@@ -47,18 +47,6 @@ def parse_bytes(text):
     return n * mult
 
 
-def dir_size(path):
-    """目录下文件的实际占用字节数。"""
-    total = 0
-    try:
-        for e in os.scandir(path):
-            if e.is_file():
-                total += e.stat().st_size
-    except FileNotFoundError:
-        pass
-    return total
-
-
 def clean_data():
     for d in (UPLOAD_DIR, WORK_DIR):
         shutil.rmtree(d, ignore_errors=True)
@@ -131,7 +119,10 @@ def settings():
                     raise ValueError
         except ValueError:
             return jsonify(error="限制格式不正确"), 400
-        job.set_limits(mem_limit=mem_limit, byte_limit=byte_limit)
+        ok, reason = job.set_limits(mem_limit=mem_limit, byte_limit=byte_limit)
+        if not ok:
+            # 新上限不足以容纳已有工作文件 + 已获准但尚未写入的字节：沿用原上限
+            return jsonify(error=reason, byte_limit=job.snapshot()["byte_limit"]), 409
         return jsonify(ok=True)
 
 
@@ -154,8 +145,8 @@ def status():
     job = _current_job
     if not job:
         return jsonify(status="idle")
+    # snapshot() 内的 used_actual 与暂停提示来自同一次工作目录扫描
     snap = job.snapshot()
-    snap["used_actual"] = dir_size(WORK_DIR)  # 磁盘上的实际占用
     snap["can_download"] = job.status == STATUS_DONE
     return jsonify(snap)
 

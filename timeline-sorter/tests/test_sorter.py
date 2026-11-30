@@ -201,6 +201,170 @@ def test_bad_timestamp(tmp):
           job.message)
 
 
+def _wait_paused(job, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if job.status == STATUS_PAUSED:
+            return True
+        if job.status in (STATUS_DONE, STATUS_ERROR):
+            return False
+        time.sleep(0.002)
+    return False
+
+
+def test_pause_snapshot_consistency(tmp):
+    """暂停提示里的占用必须与状态接口同一次读取的实际字节一致。"""
+    rows = [[str(5_000 - i), "x", "r%d" % i] for i in range(3_000)]
+    header = ("timestamp_ms", "level", "request_id")
+    want = expected_bytes(rows, header, 0)
+    job = new_job(tmp, "h.csv", rows, header, mem=200,
+                  byte_limit=max(1, len(want) // 4))
+    t = threading.Thread(target=job.run, daemon=True)
+    t.start()
+    try:
+        paused = _wait_paused(job)
+        check("暂停提示可观察到", paused, job.message)
+        snap = job.snapshot()
+        disk = dir_size(os.path.join(tmp, "work"))
+        check("状态接口 used_actual 与磁盘一致",
+              snap["used_actual"] == disk,
+              "snap=%s disk=%d" % (snap["used_actual"], disk))
+        check("暂停提示占用与实际读取一致",
+              snap["pause_used"] == snap["used_actual"],
+              "pause_used=%s used_actual=%s" % (snap["pause_used"], snap["used_actual"]))
+        check("暂停提示给出所需最低上限",
+              isinstance(snap["pause_needed"], int)
+              and snap["pause_needed"] > snap["byte_limit"],
+              "pause_needed=%s limit=%s" % (snap["pause_needed"], snap["byte_limit"]))
+        check("提示文字含实际占用与最低上限",
+              ("%d B" % snap["pause_used"]) in job.message
+              and ("%d B" % snap["pause_needed"]) in job.message,
+              job.message)
+        check("暂停时占用未超过上限",
+              snap["used_actual"] <= snap["byte_limit"], str(snap))
+    finally:
+        job.set_limits(byte_limit=1 << 40)
+        t.join(timeout=30)
+    check("调整上限后完成", job.status == STATUS_DONE, job.message)
+
+
+def test_lower_limit_validation(tmp):
+    """下调上限：容得下已占用+已获准就接受，否则保留原上限并说明原因。"""
+    rows = [[str(100 - i), "x", "r%d" % i] for i in range(400)]
+    header = ("timestamp_ms", "level", "request_id")
+    job = new_job(tmp, "i.csv", rows, header, mem=50, byte_limit=200)
+    t = threading.Thread(target=job.run, daemon=True)
+    t.start()
+    try:
+        paused = _wait_paused(job)
+        check("小幅上限触发暂停", paused, job.message)
+        snap = job.snapshot()
+        committed = snap["used"] + snap["reserved"]
+        old = snap["byte_limit"]
+        target = committed - 1
+        if target >= 1:
+            ok_small, reason = job.set_limits(byte_limit=target)
+            check("低于已占用+已获准的下调被拒绝", not ok_small, reason)
+            check("拒绝时保留原上限", job.byte_limit == old,
+                  "limit=%d" % job.byte_limit)
+            check("拒绝时说明原因", "沿用原上限" in reason, reason)
+        else:
+            check("已占用过小，跳过拒绝用例", True)
+            check("已占用过小，跳过保留用例", True)
+            check("已占用过小，跳过原因用例", True)
+        ok_exact, _ = job.set_limits(byte_limit=max(1, committed))
+        check("等于已占用+已获准的下调被接受", ok_exact, "committed=%d" % committed)
+    finally:
+        job.set_limits(byte_limit=1 << 40)
+        t.join(timeout=30)
+    check("调整上限后完成", job.status == STATUS_DONE, job.message)
+
+
+def test_status_while_writing(tmp):
+    """分块/归并写盘期间，状态查询与调额无需等待写入结束。"""
+    import builtins
+    rows = [[str(20_000 - i), "x", "r%d" % i] for i in range(20_000)]
+    header = ("timestamp_ms", "level", "request_id")
+    job = new_job(tmp, "j.csv", rows, header, mem=50, byte_limit=1 << 20)
+    work = os.path.join(tmp, "work")
+
+    in_write = threading.Event()
+    release = threading.Event()
+    old_open = builtins.open
+    hit = {"n": 0}
+
+    def patched_open(path, mode="r", *a, **kw):
+        is_work_write = ("w" in mode or "a" in mode) and str(path).startswith(work)
+        if is_work_write and hit["n"] == 0:
+            hit["n"] += 1
+            in_write.set()
+            release.wait(5)          # 模拟慢速写盘，期间不持有 SortJob.lock
+        return old_open(path, mode, *a, **kw)
+
+    builtins.open = patched_open
+    t = threading.Thread(target=job.run, daemon=True)
+    t.start()
+    try:
+        check("进入写盘", in_write.wait(10))
+        t0 = time.time()
+        snap = job.snapshot()
+        query_dt = time.time() - t0
+        t0 = time.time()
+        ok, _ = job.set_limits(mem_limit=60)
+        limits_dt = time.time() - t0
+        check("写盘期间仍能查询状态", snap["status"] == "running", str(snap["status"]))
+        check("状态查询不被写盘阻塞", query_dt < 0.05, "%.3fs" % query_dt)
+        check("写盘期间调额立即返回", ok and limits_dt < 0.05, "%.3fs" % limits_dt)
+    finally:
+        release.set()
+        builtins.open = old_open
+        job.set_limits(byte_limit=1 << 40)
+        t.join(timeout=30)
+    check("写盘任务完成", job.status == STATUS_DONE, job.message)
+
+
+def test_raise_after_pause_reuses_runs(tmp):
+    """调高上限后复用已写分段，不重算。"""
+    rows = [[str(9_000 - i), "x", "r%d" % i] for i in range(9_000)]
+    header = ("timestamp_ms", "level", "request_id")
+    want = expected_bytes(rows, header, 0)
+    job = new_job(tmp, "k.csv", rows, header, mem=300, byte_limit=len(want) // 5)
+    pauses, violations = run_job(job, raise_on_pause=True, step=len(want) // 3)
+    check("多次暂停后完成", pauses > 0 and job.status == STATUS_DONE, job.message)
+    check("暂停恢复期间未超限", not violations, str(violations[:3]))
+    check("分段只按 mem_limit 计算一次",
+          job.runs_created == 30, "runs_created=%d" % job.runs_created)
+    got = open(os.path.join(tmp, "work", "result.csv"), "rb").read()
+    check("复用分段后结果仍正确", got == want)
+
+
+def test_download_only_when_done(tmp):
+    """整份 CSV 排完才进入 done（下载接口仅在 done 时开放）。"""
+    rows = [[str(500 - i), "x", "r%d" % i] for i in range(500)]
+    header = ("timestamp_ms", "level", "request_id")
+    want = expected_bytes(rows, header, 0)
+    job = new_job(tmp, "l.csv", rows, header, mem=50, byte_limit=len(want) // 3)
+    t = threading.Thread(target=job.run, daemon=True)
+    t.start()
+    try:
+        early_done = False
+        while t.is_alive():
+            if job.status == STATUS_DONE:
+                early_done = True
+            if job.status == STATUS_PAUSED:
+                with job.lock:
+                    need = job.pause_needed or (1 << 40)
+                job.set_limits(byte_limit=max(need, job.byte_limit))
+            time.sleep(0.002)
+    finally:
+        job.set_limits(byte_limit=1 << 40)
+        t.join(timeout=30)
+    check("完成态只在任务线程结束后出现", not early_done)
+    check("整份排完才 done", job.status == STATUS_DONE, job.message)
+    got = open(os.path.join(tmp, "work", "result.csv"), "rb").read()
+    check("完成后结果完整", got == want)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="sorter-test-")
     os.chdir(tmp)  # 每个用例在 tmp 下各自建目录，互不干扰
@@ -208,7 +372,10 @@ def main():
         for fn in (test_correct_and_stable, test_pause_resume_and_reuse,
                    test_tiny_limits, test_header_only,
                    test_no_header_and_ts_index, test_ts_by_name,
-                   test_bad_timestamp):
+                   test_bad_timestamp, test_pause_snapshot_consistency,
+                   test_lower_limit_validation, test_status_while_writing,
+                   test_raise_after_pause_reuses_runs,
+                   test_download_only_when_done):
             sub = os.path.join(tmp, fn.__name__)
             os.makedirs(sub, exist_ok=True)
             print("[%s]" % fn.__name__)

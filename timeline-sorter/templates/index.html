@@ -179,6 +179,7 @@ async function poll() {
       $("preview").textContent = (p.lines || []).join("\n") || "（空结果）";
     } catch (e) { $("preview").textContent = "预览加载失败"; }
   }
+  if (!active) $("limits-card").classList.add("hidden");
 }
 
 $("upload-form").addEventListener("submit", async e => {
@@ -199,6 +200,8 @@ $("limits-form").addEventListener("submit", async e => {
   else e.target.reset();
   poll();
 });
+
+
 
 $("reset-form").addEventListener("submit", async e => {
   e.preventDefault();
